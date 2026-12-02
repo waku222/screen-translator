@@ -7,7 +7,7 @@ set -uo pipefail
 # （PyObjC 経由の Vision がバンドル内でのみ失敗した）、修正のたびにここまで確認する。
 
 APP="/Applications/ScreenTranslator.app"
-HELPER="$APP/Contents/Resources/translate-helper"
+HELPER="$APP/Contents/Resources/ScreenTranslatorHelper"
 LOG="$HOME/Library/Logs/ScreenTranslator.log"
 FAILED=0
 

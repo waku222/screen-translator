@@ -142,6 +142,8 @@ struct TranslateHelper {
                     )
                     emit(Response(ok: true, text: text))
                 } catch {
+                    // 応答の文言だけでは原因が追えないので、詳細をヘルパーのログ（stderr）に残す
+                    logError("ocr failed: \(error)")
                     emit(Response(ok: false, error: describe(error)))
                 }
                 continue
@@ -178,6 +180,12 @@ struct TranslateHelper {
         }
     }
     
+    /// 診断用の出力（呼び出し側が ~/Library/Logs/ScreenTranslator-helper.log に回す）
+    static func logError(_ message: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        FileHandle.standardError.write(Data("\(stamp) \(message)\n".utf8))
+    }
+
     /// stdin を JSON として読み込む
     static func readRequest() throws -> Request {
         let data = FileHandle.standardInput.readDataToEndOfFile()

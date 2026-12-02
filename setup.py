@@ -3,10 +3,11 @@ from setuptools import setup
 APP = ['src/main.py']
 
 # Contents/Resources/ に置かれる。
-# translate-helper は Apple のオンデバイス翻訳を呼ぶ Swift 製の補助実行ファイル、
+# ScreenTranslatorHelper は翻訳と文字認識を担う Swift 製の補助実行ファイル
+# （build_app.sh が helper/translate-helper を複製して作る）、
 # config.yaml は初回起動時にユーザー領域へ複製される設定のひな形。
 DATA_FILES = [
-    'helper/translate-helper',
+    'helper/ScreenTranslatorHelper',
     'config.yaml',
 ]
 

@@ -19,6 +19,12 @@ echo "Building translation helper (Swift)..."
 swiftc -O -parse-as-library -target arm64-apple-macos26.0 \
   helper/translate_helper.swift -o helper/translate-helper
 
+# .app に入れるものは名前を変える。Vision のコンパイル済みモデルは
+# ~/Library/Caches/<実行ファイル名>/ に1組だけ置かれ、名前が同じで署名の違う
+# 実行ファイル（開発用の helper/translate-helper）を動かすと作り直される。
+# すると常駐しているアプリのヘルパーは以後の文字認識がすべて失敗する（2026-12-02 に実験で確認）。
+cp helper/translate-helper helper/ScreenTranslatorHelper
+
 # 2. 依存関係のインストール
 echo "Installing/Updating dependencies..."
 ./venv/bin/pip install -r requirements.txt

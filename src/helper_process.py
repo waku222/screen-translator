@@ -40,9 +40,11 @@ def find_helper() -> Optional[Path]:
     if env_path:
         candidates.append(Path(env_path))
 
-    # py2app でバンドルされた場合: Contents/Resources/translate-helper
+    # py2app でバンドルされた場合: Contents/Resources/ScreenTranslatorHelper
+    # 開発用と名前を分けているのは、Vision のモデルキャッシュが実行ファイル名ごとに
+    # 1組しか置かれず、署名の違う同名の実行ファイル同士で追い出し合うため
     if getattr(sys, 'frozen', False):
-        candidates.append(Path(sys.executable).parent.parent / 'Resources' / 'translate-helper')
+        candidates.append(Path(sys.executable).parent.parent / 'Resources' / 'ScreenTranslatorHelper')
 
     # リポジトリから実行している場合: <repo>/helper/translate-helper
     repo_root = Path(__file__).parent.parent
@@ -76,11 +78,23 @@ class HelperProcess:
         self._process: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()
 
-    def request(self, payload: dict, timeout: Optional[float] = None) -> dict:
-        """ヘルパーに依頼して結果を受け取る"""
+    def request(self, payload: dict, timeout: Optional[float] = None,
+                discard_if_failed: bool = False) -> dict:
+        """
+        ヘルパーに依頼して結果を受け取る
+
+        Args:
+            discard_if_failed: 応答が失敗（ok が偽）ならそのプロセスを捨てる。
+                応答を読んだのと同じロックの中で捨てるので、別のスレッドが
+                作り直したばかりの健全なプロセスを誤って止めることがない
+        """
         wait = self.timeout if timeout is None else timeout
 
-        with self._lock:
+        # 別スレッド（暖機・定期点検）がモデルを作り直している間はロックが空かない。
+        # その待ちも応答の期限に含め、いつまでも待ち続けないようにする
+        if not self._lock.acquire(timeout=wait):
+            raise HelperError(f"ヘルパーが別の処理で使用中です（{wait:.0f}秒待ちました）")
+        try:
             process = self._ensure_process()
             try:
                 process.stdin.write(json.dumps(payload) + "\n")
@@ -91,10 +105,17 @@ class HelperProcess:
 
             line = self._read_line(process, wait)
 
-        try:
-            return json.loads(line)
-        except json.JSONDecodeError as e:
-            raise HelperError(f"ヘルパーの応答を解釈できませんでした: {line[:200]}") from e
+            try:
+                result = json.loads(line)
+            except json.JSONDecodeError as e:
+                self._stop()
+                raise HelperError(f"ヘルパーの応答を解釈できませんでした: {line[:200]}") from e
+
+            if discard_if_failed and not result.get('ok'):
+                self._stop()
+        finally:
+            self._lock.release()
+        return result
 
     def run_once(self, payload: dict, extra_args: Optional[list] = None,
                  timeout: Optional[float] = None) -> dict:

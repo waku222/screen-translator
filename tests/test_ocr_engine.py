@@ -38,17 +38,16 @@ class FakeHelper:
     def __init__(self, responses):
         self.responses = list(responses)
         self.requests = []
-        self.restarts = 0
+        self.discards = 0
 
-    def request(self, payload, timeout=None):
+    def request(self, payload, timeout=None, discard_if_failed=False):
         self.requests.append(payload)
         response = self.responses.pop(0)
         if isinstance(response, Exception):
             raise response
+        if discard_if_failed and not response.get('ok'):
+            self.discards += 1
         return response
-
-    def restart(self):
-        self.restarts += 1
 
 
 @helper_required
@@ -73,16 +72,13 @@ def test_failure_restarts_helper_and_retries():
     engine = OCREngine(['en-US'], helper=helper)
 
     assert engine.extract_text(_text_image()) == 'recovered'
-    assert helper.restarts == 1
+    assert helper.discards == 1
     assert len(helper.requests) == 2
 
 
 def test_persistent_failure_raises_ocr_error():
     """作り直しても失敗し続ける場合は OCRError になることを確認"""
-    helper = FakeHelper([
-        {'ok': False, 'error': 'e5rt エラー'},
-        {'ok': False, 'error': 'e5rt エラー'},
-    ])
+    helper = FakeHelper([{'ok': False, 'error': 'e5rt エラー'}] * OCREngine.MAX_ATTEMPTS)
     engine = OCREngine(['en-US'], helper=helper)
 
     with pytest.raises(OCRError):
@@ -90,9 +86,44 @@ def test_persistent_failure_raises_ocr_error():
     assert len(helper.requests) == OCREngine.MAX_ATTEMPTS
 
 
+def test_last_failed_helper_is_discarded():
+    """最後の試行で失敗したヘルパーも捨てることを確認
+
+    残すと次の依頼の1回目が確実に失敗する（2026-11-24・12-02 に実際に起きた）。
+    """
+    helper = FakeHelper([{'ok': False, 'error': 'e5rt エラー'}] * OCREngine.MAX_ATTEMPTS)
+    engine = OCREngine(['en-US'], helper=helper)
+
+    with pytest.raises(OCRError):
+        engine.extract_text(_text_image())
+    assert helper.discards == OCREngine.MAX_ATTEMPTS
+
+
+def test_probe_reads_through_helper():
+    """点検用の読み取りもヘルパーを通ることを確認"""
+    helper = FakeHelper([{'ok': True, 'text': 'warm up'}])
+    assert OCREngine(['en-US'], helper=helper).probe() == 'warm up'
+    assert helper.requests[0]['op'] == 'ocr'
+
+
+def test_probe_with_no_text_is_failure():
+    """点検用の画像から何も読めなければ失敗とみなすことを確認"""
+    helper = FakeHelper([{'ok': True, 'text': '  '}])
+    with pytest.raises(OCRError):
+        OCREngine(['en-US'], helper=helper).probe(attempts=1)
+
+
+def test_probe_attempts_override():
+    """点検では試行回数を減らせることを確認"""
+    helper = FakeHelper([{'ok': False, 'error': 'e5rt'}] * 2)
+    with pytest.raises(OCRError):
+        OCREngine(['en-US'], helper=helper).probe(attempts=2)
+    assert len(helper.requests) == 2
+
+
 def test_helper_error_is_wrapped():
     """ヘルパーとの通信エラーも OCRError として扱うことを確認"""
-    helper = FakeHelper([HelperError("応答なし"), HelperError("応答なし")])
+    helper = FakeHelper([HelperError("応答なし")] * OCREngine.MAX_ATTEMPTS)
     engine = OCREngine(['en-US'], helper=helper)
 
     with pytest.raises(OCRError):
@@ -104,9 +135,9 @@ def test_temp_file_is_removed():
     captured = {}
 
     class PathRecordingHelper(FakeHelper):
-        def request(self, payload, timeout=None):
+        def request(self, payload, timeout=None, discard_if_failed=False):
             captured['path'] = payload['imagePath']
-            return super().request(payload, timeout)
+            return super().request(payload, timeout, discard_if_failed)
 
     helper = PathRecordingHelper([{'ok': True, 'text': 'ok'}])
     OCREngine(['en-US'], helper=helper).extract_text(_text_image())

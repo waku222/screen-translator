@@ -17,6 +17,7 @@ from ui.region_selector import RegionSelector
 from ui.result_window import ResultWindow
 from capture.screen_capture import ScreenCapture
 from ocr.ocr_engine import OCREngine, OCRError
+from ocr.health_check import OCRHealthCheck
 from translator import BaseTranslator, TranslationError, create_translator
 from hotkey_listener import HotkeyListener
 from config import get_config
@@ -153,8 +154,14 @@ class MainApp(QObject):
         self.worker_thread = None
         self.worker = None
         
-        # 暖機（初回のモデル構築）が終わったか
+        # 暖機（初回のモデル構築）が終わったか。定期点検で失敗すると False に戻る
         self.warmup_done = False
+        
+        # 文字認識の定期点検（暖機が終わってから始める）
+        self.health_check = OCRHealthCheck(
+            lambda: self.ocr,
+            on_result=self._on_health_check_result,
+        )
         
         # 処理中フラグ。連打で選択オーバーレイやワーカーが多重に走るのを防ぐ
         self.busy = False
@@ -203,28 +210,32 @@ class MainApp(QObject):
     
     def _warmup_loop(self):
         """暖機を成功するまで数回試す"""
-        for attempt in range(1, self.WARMUP_ATTEMPTS + 1):
-            if self._warmup():
-                self.warmup_done = True
-                return
-            if attempt < self.WARMUP_ATTEMPTS:
-                self.logger.info(f"Retrying warmup ({attempt}/{self.WARMUP_ATTEMPTS})")
-                time.sleep(self.WARMUP_RETRY_WAIT)
-        self.logger.error("Warmup did not succeed; first capture may be slow or fail")
+        try:
+            for attempt in range(1, self.WARMUP_ATTEMPTS + 1):
+                if self._warmup():
+                    self.warmup_done = True
+                    return
+                if attempt < self.WARMUP_ATTEMPTS:
+                    self.logger.info(f"Retrying warmup ({attempt}/{self.WARMUP_ATTEMPTS})")
+                    time.sleep(self.WARMUP_RETRY_WAIT)
+            self.logger.error("Warmup did not succeed; first capture may be slow or fail")
+        finally:
+            # 暖機が失敗しても、点検が後から作り直しを試みる
+            self.health_check.start()
+    
+    def _on_health_check_result(self, ok: bool):
+        """定期点検の結果（別スレッドから呼ばれる。UI には触らない）"""
+        # 失敗したら次の利用時は作り直しで待たされるので、進捗表示で知らせる
+        self.warmup_done = ok
     
     def _warmup(self) -> bool:
         """暖機の実処理（別スレッド。UI には触らない）。成功したら True"""
         try:
-            from PIL import Image, ImageDraw
-            
             started = time.perf_counter()
             with self._components_lock:
                 if self.ocr is None:
                     self.ocr = OCREngine(self._ocr_languages())
-            # 認識させる中身は何でもよいが、空画像だと処理が走らないので文字を描く
-            image = Image.new('RGB', (320, 80), 'white')
-            ImageDraw.Draw(image).text((10, 30), "warm up", fill='black')
-            warm_text = self.ocr.extract_text(image)
+            warm_text = self.ocr.probe()
             ocr_done = time.perf_counter()
             
             with self._components_lock:
@@ -508,9 +519,9 @@ class MainApp(QObject):
         if self.warmup_done:
             self._ensure_result_window().show_progress()
         else:
-            # 初回はモデルの構築待ちで1分近くかかることがある
+            # 初回や作り直しの直後はモデルの構築待ちで1分近くかかることがある
             self._ensure_result_window().show_progress(
-                "初回の準備中です（1分ほどかかることがあります）…"
+                "文字認識の準備中です（1分ほどかかることがあります）…"
             )
     
     def _ensure_result_window(self) -> ResultWindow:
@@ -522,6 +533,8 @@ class MainApp(QObject):
     def on_translation_finished(self, original: str, translated: str):
         """翻訳完了時"""
         self.busy = False
+        # 文字認識が働いたので、点検の失敗で出していた「準備中」の表示を解く
+        self.warmup_done = True
         self._ensure_result_window().show_result(original, translated)
     
     def on_translation_error(self, error_message: str, original: str = ""):
@@ -546,6 +559,7 @@ class MainApp(QObject):
     
     def quit(self):
         """アプリケーションを終了"""
+        self.health_check.stop()
         if self.hotkey_listener:
             self.hotkey_listener.stop()
         if self.tray_icon:
